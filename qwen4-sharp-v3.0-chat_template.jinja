@@ -1,34 +1,26 @@
-{#- Qwen4-Sharp v3.1 — llama.cpp / minja ONLY. Unified, no mode, no config.
-    v2.0 had mode=chat/code/agent/teach/math. That was too complicated: most people
-    never change a setting, and many clients cannot even send chat_template_kwargs.
-    v3.1 deletes mode entirely. You just use it. No setting to edit.
+{#- Qwen4-Sharp v4.0 — llama.cpp / minja ONLY. Sharp-like, minimal.
+    Recheck: v3.1 still had mode logic in disguise — preserve_thinking, max_*
+    truncation, reasoning_summary history contract, fails counter, tool-error
+    warning, verify, and an 11-line conditional terse block. That is NOT Sharp.
+    Sharp is: one effort, one terse block, render messages as-is, nothing clever.
+    Clever Jinja is what breaks in llama.cpp probing and confuses the model.
 
-    How it still covers all use cases without a mode switch:
-    Jinja is BAD at guessing task type from keywords. The MODEL is GOOD at it.
-    So task adaptation moved from Jinja branching into one natural-language block
-    the model reads and applies itself: "If this is code, do X. If teaching, do Y.
-    If math, do Z. If tools, do W." The model picks the line that matches your
-    actual request. Jinja never guesses.
-
-    Defaults (no kwargs needed):
-      effort = xhigh, thinking on, history = last reasoning full + older summarised.
-    Standard kwargs still honoured if your server/client sends them:
-      reasoning_effort = low / high / xhigh / off, enable_thinking = true / false.
-    Nothing else to set. No mode, no terse, no verify, no preserve to configure.
-
-    HISTORY (unified for chat + agent):
-      Last assistant turn keeps full reasoning. Older turns keep reasoning_summary
-      if your harness provides it, else they drop reasoning (final answers stay).
-      Your harness should summarise older reasoning to 2-3 lines into
-      `reasoning_summary` before re-feeding history. Jinja cannot summarise.
+    v4.0 deletes all of it:
+      - NO mode, NO presets, NO verify, NO preserve_thinking, NO max_* truncation,
+        NO reasoning_summary, NO tool-error counter / warning, NO history dropping.
+      - Only standard kwargs: reasoning_effort, enable_thinking.
+        Nothing else to set. Default effort = xhigh (per request).
+      - Messages render as-is. Reasoning stays. Tool results stay. No truncation,
+        no dropping, no summary. If history is too long, your harness trims it —
+        the template does not guess what to drop.
+      - Terse block is 7 lines, not 11+. Model picks shape from your prompt itself.
 
     Minja-safe: ZERO raise_exception, ZERO {% generation %}, ZERO sort,
     ZERO .startswith() / .split() / .join(), ZERO previtem / nextitem.
-    Unknown input tolerated, never raised — llama.cpp probes with synthetic
-    messages to build its tool parser. Any raise breaks that probe.
+    Unknown input tolerated, never raised.
 
     Usage:
-      llama-server -m Qwen4-35B-A3B-*.gguf --jinja --chat-template-file qwen4-sharp-v3.1-llama.cpp-chat_template.jinja
+      llama-server -m Qwen4-35B-A3B-*.gguf --jinja --chat-template-file qwen4-sharp-v4.0-llama.cpp-chat_template.jinja
     No --chat-template-kwargs needed.
 -#}
 {%- set _effort = 'xhigh' -%}
@@ -51,23 +43,13 @@
     {%- set _effort = 'off' -%}
   {%- endif -%}
 {%- endif -%}
-{%- set _preserve_all = false -%}
-{%- if preserve_thinking is defined and preserve_thinking is not none -%}{%- set _preserve_all = preserve_thinking -%}{%- endif -%}
-{%- set _max_arg = 0 -%}
-{%- if max_tool_arg_chars is defined and max_tool_arg_chars is not none -%}{%- set _max_arg = max_tool_arg_chars -%}{%- endif -%}
-{%- set _max_resp = 4000 -%}
-{%- if max_tool_response_chars is defined and max_tool_response_chars is not none -%}{%- set _max_resp = max_tool_response_chars -%}{%- endif -%}
-{%- set _max_reason = 0 -%}
-{%- if max_reasoning_chars is defined and max_reasoning_chars is not none -%}{%- set _max_reason = max_reasoning_chars -%}{%- endif -%}
-{%- set _has_tools = false -%}
-{%- if tools is defined and tools -%}{%- set _has_tools = true -%}{%- endif -%}
 {%- set _effort_line = 'Reasoning effort is set to ' + _effort + '.' -%}
 {%- if _thinking and _effort == 'xhigh' -%}
-  {%- set _effort_line = _effort_line + ' Think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer. Stop when evidence is sufficient — do not re-verify a conclusion you already checked, and do not loop over the same approach.' -%}
+  {%- set _effort_line = _effort_line + ' Think carefully, validate key assumptions, consider plausible alternatives. Stop when evidence is sufficient — do not re-verify a conclusion you already checked, and do not loop over the same approach.' -%}
 {%- elif _thinking and _effort == 'low' -%}
-  {%- set _effort_line = _effort_line + ' Keep thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.' -%}
+  {%- set _effort_line = _effort_line + ' Keep thinking brief and focused, move directly to the conclusion.' -%}
 {%- endif -%}
-{%- set _terse = 'Answer directly, after thinking. Lead with the answer, then only what it needs to be correct and usable.\nNever: open with preamble or pleasantries; restate the question; add filler transitions; hedge with niceties; or repeat a point you already made.\nAlways: keep essential steps, caveats, uncertainties, and specifics — never drop correctness or a needed warning for brevity. Keep the final answer lean. Use the least structure that conveys it (plain prose when short; lists or code only when they earn their place). If genuinely uncertain, say so and explain why — never omit uncertainty for the sake of brevity.\nMatch density to stakes: trivial question -> a line or a few lines; hard, consequential, or ambiguous task -> take the space it needs and show the check. If a user request is genuinely ambiguous, ask a sharp question, don\'t guess.\nDo not loop: if you already checked a conclusion, do not re-verify it again. If an approach failed twice, change the approach instead of retrying it.\nShape by task, use only the line that matches this request:\n- If this asks for code: output working code in a fenced code block FIRST, then a short explanation after. No preamble before the code. If fixing code, show the fixed code, not only a description of the diff.\n- If this asks to explain, teach, or learn: explain step by step with examples, take the space the task needs. Do not compress an explanation into one line.\n- If this is math: lead with the final answer, then only the steps needed to check it. For high-stakes math or code, re-check key calculations and assumptions once, then stop.\n- If this is creative writing, brainstorming, or emotional support: follow the user\'s tone and take the space the task needs.\n- If tools are available: use tools when they help, do not narrate tool calls. Do not repeat a tool call with the same arguments after failure. If a tool fails twice, change arguments or approach, or ask the user. Keep tool results in mind, do not re-call to re-check them.' -%}
+{%- set _terse = 'Answer directly, after thinking. Lead with the answer, then only what it needs to be correct and usable.\nNever: open with preamble or pleasantries; restate the question; add filler transitions; hedge with niceties; or repeat a point you already made.\nAlways: keep essential steps, caveats, uncertainties, and specifics — never drop correctness or a needed warning for brevity. Keep the final answer lean. Use the least structure that conveys it.\nMatch density to stakes: trivial -> a line or a few lines; hard -> take the space it needs and show the check. If ambiguous, ask a sharp question, don\'t guess.\nDo not loop: if you already checked a conclusion, do not re-verify it. If an approach failed twice, change the approach.\nIf this asks for code, output code first, then a short explanation. If this asks to explain, explain step by step.' -%}
 {%- macro render_content(content) -%}
   {%- if content is string -%}{{ content }}
   {%- elif content is none -%}{{- '' -}}
@@ -113,8 +95,7 @@
     {%- if _args is mapping -%}
       {%- for _an, _av in _args.items() -%}
         {{- '\n' -}}
-        {%- if _av is string -%}{%- set _avs = _av -%}{%- else -%}{%- set _avs = _av | tojson -%}{%- endif -%}
-        {%- if _max_arg > 0 and _avs | length > _max_arg -%}{{ _avs[:_max_arg] + '\n[TRUNCATED]' }}{%- else -%}{{ _avs }}{%- endif -%}
+        {%- if _av is string -%}{{ _av }}{%- else -%}{{ _av | tojson }}{%- endif -%}
         {{- '\n\n' -}}
       {%- endfor -%}
     {%- endif -%}
@@ -138,51 +119,26 @@
 {%- endfor -%}
 {%- if _sys.content -%}{%- set _sys.content = _sys.content + '\n\n' + _terse -%}{%- else -%}{%- set _sys.content = _terse -%}{%- endif -%}
 {{- '<|im_start|>system\n' + _effort_line -}}
-{%- if _has_tools -%}{{- '\n\n' -}}{{ render_tools(tools) }}{%- endif -%}
+{%- if tools is defined and tools -%}{{- '\n\n' -}}{{ render_tools(tools) }}{%- endif -%}
 {{- '<|im_end|>\n' -}}
 {{- '<|im_start|>system\n' + _sys.content + '<|im_end|>\n' -}}
-{%- set _last_user = namespace(value=-1) -%}
-{%- for m in messages -%}{%- if m.role == 'user' -%}{%- set _last_user.value = loop.index0 -%}{%- endif -%}{%- endfor -%}
-{%- set _fails = namespace(value=0) -%}
 {%- for m in messages -%}
   {%- if loop.index0 < _head_count.value -%}
   {%- elif m.role == 'user' -%}
     {{- '<|im_start|>user\n' + (render_content(m.content) | trim) + '<|im_end|>\n' -}}
-    {%- set _fails.value = 0 -%}
   {%- elif m.role == 'system' or m.role == 'developer' -%}
     {{- '<|im_start|>system\n' + (render_content(m.content) | trim) + '<|im_end|>\n' -}}
   {%- elif m.role == 'assistant' -%}
-    {%- set _full = '' -%}
-    {%- if 'reasoning_content' in m -%}{%- set _full = render_reasoning(m.reasoning_content) | trim -%}
-    {%- elif 'reasoning' in m -%}{%- set _full = render_reasoning(m.reasoning) | trim -%}
-    {%- elif 'thinking' in m -%}{%- set _full = render_reasoning(m.thinking) | trim -%}
-    {%- endif -%}
-    {%- set _summ = '' -%}
-    {%- if 'reasoning_summary' in m and m.reasoning_summary is string -%}{%- set _summ = m.reasoning_summary | trim -%}{%- endif -%}
     {%- set _reason = '' -%}
-    {%- if _preserve_all -%}{%- set _reason = _full -%}
-    {%- elif loop.index0 >= _last_user.value -%}{%- set _reason = _full -%}
-    {%- elif _summ -%}{%- set _reason = _summ -%}
-    {%- else -%}{%- set _reason = '' -%}{%- endif -%}
-    {%- if _max_reason > 0 and _reason | length > _max_reason -%}{%- set _reason = _reason[:_max_reason] + '\n[REASONING TRUNCATED]' -%}{%- endif -%}
+    {%- if 'reasoning_content' in m -%}{%- set _reason = render_reasoning(m.reasoning_content) | trim -%}
+    {%- elif 'reasoning' in m -%}{%- set _reason = render_reasoning(m.reasoning) | trim -%}
+    {%- elif 'thinking' in m -%}{%- set _reason = render_reasoning(m.thinking) | trim -%}
+    {%- endif -%}
     {{- '<|im_start|>assistant\n<think>' + _reason + '</think>' + (render_content(m.content) | trim) -}}
     {%- if 'tool_calls' in m and m.tool_calls -%}{{ render_tool_calls(m.tool_calls) }}{%- endif -%}
     {{- '<|im_end|>\n' -}}
   {%- elif m.role == 'tool' -%}
-    {%- set _tc = render_content(m.content) | trim -%}
-    {%- if _max_resp > 0 and _tc | length > _max_resp -%}{%- set _tc = _tc[:_max_resp] + '\n[TRUNCATED - original length ' + (_tc | length | string) + ' chars]' -%}{%- endif -%}
-    {%- set _cl = _tc | lower -%}
-    {%- set _head = _cl[:200] -%}
-    {%- set _is_code = ('throw new ' in _cl) or ('console.error' in _cl) or ('import ' in _head) or ('def ' in _head) -%}
-    {%- set _err_ok = ('"error": null' in _head) or ('"error":null' in _head) or ('"error": false' in _head) or ('exit code: 0' in _head) -%}
-    {%- set _strong = false -%}
-    {%- if not _is_code and not _err_ok -%}
-      {%- if ('"error":' in _head) or ('"status": "error"' in _head) or ('traceback (most recent call last):' in _head) or ('command not found' in _head) or ('fatal:' in _head) or (_head[:10] == 'exception:') or (_head[:10] == 'failed to ') -%}{%- set _strong = true -%}{%- endif -%}
-    {%- endif -%}
-    {%- if _strong -%}{%- set _fails.value = _fails.value + 1 -%}{%- else -%}{%- set _fails.value = 0 -%}{%- endif -%}
-    {{- '<|im_start|>tool\n' + _tc -}}
-    {%- if _fails.value >= 2 -%}{{- '\n\nSYSTEM: ' + (_fails.value | string) + ' consecutive tool errors. You already tried this path twice. Change arguments or approach, or ask the user — do not repeat the same call.' -}}{%- endif -%}
-    {{- '\n<|im_end|>\n' -}}
+    {{- '<|im_start|>tool\n' + (render_content(m.content) | trim) + '\n<|im_end|>\n' -}}
   {%- else -%}
     {{- '' -}}
   {%- endif -%}
