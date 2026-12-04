@@ -1,0 +1,266 @@
+{#- Qwen4-Sharp v2.0 — llama.cpp / minja ONLY. Do NOT use in Transformers / vLLM.
+    v1.1 was the Transformers file. This file replaces it for llama.cpp users.
+    Minja-safe by construction: ZERO raise_exception, ZERO {% generation %}, ZERO sort,
+    ZERO .startswith() / .split() / .join(), ZERO previtem / nextitem.
+    Unknown input is tolerated, never raised — llama.cpp probes the template with
+    synthetic messages (system not first, tools with no user query) to build its
+    tool-call parser. Any raise breaks that probe.
+
+    MODES (via chat_template_kwargs only, NOT in-prompt tokens — minja cannot strip them):
+      mode=chat   (default)  high, terse, preserve reasoning
+      mode=code   high, terse, code-first, preserve reasoning
+      mode=agent  high, terse, tool discipline, DROP old reasoning (history contract),
+                  tool-response truncation ON (4000 chars)
+      mode=teach  high, terse OFF, step-by-step, preserve reasoning
+      mode=math   xhigh, terse, answer-first, preserve reasoning
+    Explicit kwargs override mode: reasoning_effort, terse / verbose, preserve_thinking,
+    verify, tool_error_warning, max_tool_arg_chars, max_tool_response_chars, max_reasoning_chars.
+    Example: mode=agent + reasoning_effort=xhigh keeps agent behaviour but with xhigh.
+    Example: mode=teach + terse=true keeps teach content but with terseness.
+
+    HISTORY CONTRACT (the agent-run win — single-turn terseness is small, history is big):
+      - Assistant messages may carry `reasoning_summary` (string). When preserve_thinking
+        is false (agent default), the template renders the SUMMARY, not the full reasoning.
+        When preserve is true, full reasoning wins if present, summary is ignored.
+      - Your harness should: keep last full reasoning, summarise older reasoning to 2-3
+        lines into `reasoning_summary`, then drop the full text before re-feeding history.
+        Jinja cannot summarise — the harness must do it. The template only honours it.
+      - Tool truncation in-template is head-only (minja cannot reliably do head+tail
+        slicing). Log head+tail truncation belongs in the harness, before the template.
+
+    VERIFY (opt-in, never default):
+      verify=true adds one re-check line: check key calculations / assumptions once, then stop.
+      For code, prefer external verification (run tests, feed result as tool result)
+      over self-verification in thinking — self-verification is where re-verify loops start.
+
+    Usage:
+      llama-server -m Qwen4-35B-A3B-*.gguf --jinja --chat-template-file qwen4-sharp-v2.0-llama.cpp-chat_template.jinja
+-#}
+{%- set _mode_raw = 'chat' -%}
+{%- if mode is defined and mode is not none -%}{%- set _mode_raw = mode | string | lower -%}{%- endif -%}
+{%- set _mode = 'chat' -%}
+{%- if _mode_raw in ('chat', 'code', 'agent', 'teach', 'math') -%}{%- set _mode = _mode_raw -%}
+{%- elif _mode_raw in ('coding', 'coder', 'dev') -%}{%- set _mode = 'code' -%}
+{%- elif _mode_raw in ('agentic', 'tool', 'tools') -%}{%- set _mode = 'agent' -%}
+{%- elif _mode_raw in ('teacher', 'explain', 'learning') -%}{%- set _mode = 'teach' -%}
+{%- elif _mode_raw in ('mathematics', 'reasoning') -%}{%- set _mode = 'math' -%}
+{%- endif -%}
+{#- Effort: explicit reasoning_effort wins, else mode default -#}
+{%- set _effort = 'high' -%}
+{%- if _mode == 'math' -%}{%- set _effort = 'xhigh' -%}{%- endif -%}
+{%- if reasoning_effort is defined and reasoning_effort is not none -%}
+  {%- set _er = reasoning_effort | string | lower -%}
+  {%- if _er in ('none', 'off', 'false') -%}{%- set _effort = 'off' -%}
+  {%- elif _er in ('minimal', 'low') -%}{%- set _effort = 'low' -%}
+  {%- elif _er in ('medium', 'high') -%}{%- set _effort = 'high' -%}
+  {%- elif _er in ('xhigh', 'max', 'extreme', 'ultracode', 'deep', 'long') -%}{%- set _effort = 'xhigh' -%}
+  {%- else -%}{%- set _effort = 'high' -%}{%- endif -%}
+{%- endif -%}
+{%- set _thinking = true -%}
+{%- if _effort == 'off' -%}{%- set _thinking = false -%}{%- endif -%}
+{%- if enable_thinking is defined and enable_thinking is not none -%}
+  {%- if enable_thinking -%}
+    {%- set _thinking = true -%}
+    {%- if _effort == 'off' -%}{%- set _effort = 'high' -%}{%- endif -%}
+  {%- else -%}
+    {%- set _thinking = false -%}
+    {%- set _effort = 'off' -%}
+  {%- endif -%}
+{%- endif -%}
+{#- Terse: explicit terse / verbose wins, else mode default (teach = off) -#}
+{%- set _terse_on = true -%}
+{%- if _mode == 'teach' -%}{%- set _terse_on = false -%}{%- endif -%}
+{%- if terse is defined and terse is not none -%}{%- set _terse_on = terse -%}{%- endif -%}
+{%- if verbose is defined and verbose -%}{%- set _terse_on = false -%}{%- endif -%}
+{#- Preserve: explicit wins, else agent = false, others = true -#}
+{%- set _preserve = true -%}
+{%- if _mode == 'agent' -%}{%- set _preserve = false -%}{%- endif -%}
+{%- if preserve_thinking is defined and preserve_thinking is not none -%}{%- set _preserve = preserve_thinking -%}{%- endif -%}
+{%- if preserve_reasoning is defined and preserve_reasoning is not none and preserve_thinking is not defined -%}{%- set _preserve = preserve_reasoning -%}{%- endif -%}
+{#- Verify, tool warning, truncation knobs -#}
+{%- set _verify = false -%}
+{%- if verify is defined and verify is not none -%}{%- set _verify = verify -%}{%- endif -%}
+{%- set _tool_warn = true -%}
+{%- if tool_error_warning is defined and tool_error_warning is not none -%}{%- set _tool_warn = tool_error_warning -%}{%- endif -%}
+{%- set _max_arg = 0 -%}
+{%- if max_tool_arg_chars is defined and max_tool_arg_chars is not none -%}{%- set _max_arg = max_tool_arg_chars -%}{%- endif -%}
+{%- set _max_resp = 0 -%}
+{%- if _mode == 'agent' -%}{%- set _max_resp = 4000 -%}{%- endif -%}
+{%- if max_tool_response_chars is defined and max_tool_response_chars is not none -%}{%- set _max_resp = max_tool_response_chars -%}{%- endif -%}
+{%- set _max_reason = 0 -%}
+{%- if max_reasoning_chars is defined and max_reasoning_chars is not none -%}{%- set _max_reason = max_reasoning_chars -%}{%- endif -%}
+{%- set _has_tools = false -%}
+{%- if tools is defined and tools -%}{%- set _has_tools = true -%}{%- endif -%}
+{%- set _effort_line = 'Reasoning effort is set to ' + _effort + '.' -%}
+{%- if _thinking and _effort == 'xhigh' -%}
+  {%- set _effort_line = _effort_line + ' Think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer. Stop when evidence is sufficient — do not re-verify a conclusion you already checked, and do not loop over the same approach.' -%}
+{%- elif _thinking and _effort == 'low' -%}
+  {%- set _effort_line = _effort_line + ' Keep thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.' -%}
+{%- endif -%}
+{%- if _verify -%}
+  {%- set _effort_line = _effort_line + ' Before the final answer, re-check key calculations and key assumptions once, then stop. Do not loop re-checking.' -%}
+{%- endif -%}
+{#- Mode-specific system block -#}
+{%- set _mode_block = '' -%}
+{%- if _mode == 'code' -%}
+  {%- set _mode_block = 'Code mode: output working code in a fenced code block FIRST, then a short explanation after. No preamble before the code. Do not explain what you will do, just do it. If fixing code, show the fixed code, not only a description of the diff.' -%}
+{%- elif _mode == 'agent' -%}
+  {%- set _mode_block = 'Agent mode: use tools when they help, do not narrate tool calls. Do not repeat a tool call with the same arguments after failure. If a tool fails twice, change arguments or approach, or ask the user. Keep tool results in mind, do not re-call to re-check them.' -%}
+{%- elif _mode == 'teach' -%}
+  {%- set _mode_block = 'Teaching mode: explain step by step, show reasoning and examples, take the space the task needs. Do not compress to one line.' -%}
+{%- elif _mode == 'math' -%}
+  {%- set _mode_block = 'Math mode: lead with the final answer, then only the steps needed to check it. Do not re-verify a checked step.' -%}
+{%- else -%}
+  {%- set _mode_block = '' -%}
+{%- endif -%}
+{%- if _thinking -%}
+  {%- set _terse_lead = 'Answer directly, after thinking. Lead with the answer, then only what it needs to be correct and usable.' -%}
+{%- else -%}
+  {%- set _terse_lead = 'Answer directly and concisely. Give the answer with only what it needs to be correct and usable.' -%}
+{%- endif -%}
+{%- if _terse_on -%}
+  {%- set _terse = _terse_lead + '\nNever: open with preamble or pleasantries; restate the question; add filler transitions; hedge with niceties; or repeat a point you already made.\nAlways: keep essential steps, caveats, uncertainties, and specifics — never drop correctness or a needed warning for brevity. Keep the final answer lean. Use the least structure that conveys it (plain prose when short; lists or code only when they earn their place). If genuinely uncertain, say so and explain why — never omit uncertainty for the sake of brevity.\nMatch density to stakes: trivial question -> a line or a few lines; hard, consequential, or ambiguous task -> take the space it needs and show the check. If a user request is genuinely ambiguous, ask a sharp question, don\'t guess.\nDo not loop: if you already checked a conclusion, do not re-verify it again. If an approach failed twice, change the approach instead of retrying it.\nThis terseness does not apply to creative writing, brainstorming, teaching, or emotional support — there, follow the user\'s tone and take the space the task needs.' -%}
+{%- else -%}
+  {%- set _terse = 'Follow the user\'s tone and take the space the task needs. Explain step by step when the task is teaching, debugging, or creative. Do not compress an explanation into one line to save tokens.' -%}
+{%- endif -%}
+{%- if _mode_block -%}
+  {%- set _terse = _terse + '\n' + _mode_block -%}
+{%- endif -%}
+{%- macro render_content(content) -%}
+  {%- if content is string -%}{{ content }}
+  {%- elif content is none -%}{{- '' -}}
+  {%- else -%}
+    {%- for item in content -%}
+      {%- if item is mapping -%}
+        {%- if item.type == 'image' or 'image' in item or 'image_url' in item -%}{{ '<|vision_start|><|image_pad|><|vision_end|>' }}
+        {%- elif item.type == 'video' or 'video' in item or 'video_url' in item -%}{{ '<|vision_start|><|video_pad|><|vision_end|>' }}
+        {%- elif item.type == 'audio' or 'audio' in item or 'audio_url' in item -%}{{ '<|audio_start|><|audio_pad|><|audio_end|>' }}
+        {%- elif 'text' in item -%}{{ item.text }}
+        {%- endif -%}
+      {%- else -%}{{ item | string }}{%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
+{%- endmacro -%}
+{%- macro render_reasoning(r) -%}
+  {%- if r is string -%}{{ r }}
+  {%- elif r is none -%}{{- '' -}}
+  {%- else -%}
+    {%- for item in r -%}
+      {%- if item is string -%}{{ item }}
+      {%- elif item is mapping and 'text' in item -%}{{ item.text }}
+      {%- else -%}{{ item | tojson }}{%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
+{%- endmacro -%}
+{%- macro render_tools(tools) -%}
+  {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+  {%- for tool in tools -%}
+    {%- if tool is mapping and 'function' in tool -%}{{ tool | tojson }}
+    {%- elif tool is mapping -%}{{ ({'type': 'function', 'function': tool}) | tojson }}
+    {%- else -%}{{ tool | tojson }}{%- endif -%}
+    {{- '\n' -}}
+  {%- endfor -%}
+  {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n\n{parameter-value}\n\n</function>\n</tool_call>' -}}
+{%- endmacro -%}
+{%- macro render_tool_calls(tool_calls) -%}
+  {%- for tc in tool_calls -%}
+    {%- set _fn = tc.function if 'function' in tc else tc -%}
+    {%- set _name = _fn.name if 'name' in _fn else '' -%}
+    {%- set _args = _fn.arguments if 'arguments' in _fn else none -%}
+    {{- '<tool_call>\n<function=' + _name + '>\n' -}}
+    {%- if _args is mapping -%}
+      {%- for _an, _av in _args.items() -%}
+        {{- '\n' -}}
+        {%- if _av is string -%}{%- set _avs = _av -%}{%- else -%}{%- set _avs = _av | tojson -%}{%- endif -%}
+        {%- if _max_arg > 0 and _avs | length > _max_arg -%}{{ _avs[:_max_arg] + '\n[TRUNCATED]' }}{%- else -%}{{ _avs }}{%- endif -%}
+        {{- '\n\n' -}}
+      {%- endfor -%}
+    {%- endif -%}
+    {{- '</function>\n</tool_call>' -}}
+  {%- endfor -%}
+{%- endmacro -%}
+{%- set _head_count = namespace(value=0) -%}
+{%- set _seen_nonsys = namespace(value=false) -%}
+{%- for m in messages -%}
+  {%- if (m.role == 'system' or m.role == 'developer') and not _seen_nonsys.value -%}{%- set _head_count.value = _head_count.value + 1 -%}
+  {%- else -%}{%- set _seen_nonsys.value = true -%}{%- endif -%}
+{%- endfor -%}
+{%- set _sys = namespace(content='') -%}
+{%- for m in messages -%}
+  {%- if loop.index0 < _head_count.value -%}
+    {%- set _part = render_content(m.content) | trim -%}
+    {%- if _part -%}
+      {%- if _sys.content -%}{%- set _sys.content = _sys.content + '\n\n' + _part -%}{%- else -%}{%- set _sys.content = _part -%}{%- endif -%}
+    {%- endif -%}
+  {%- endif -%}
+{%- endfor -%}
+{%- if _terse -%}
+  {%- if _sys.content -%}{%- set _sys.content = _sys.content + '\n\n' + _terse -%}{%- else -%}{%- set _sys.content = _terse -%}{%- endif -%}
+{%- endif -%}
+{{- '<|im_start|>system\n' + _effort_line -}}
+{%- if _has_tools -%}{{- '\n\n' -}}{{ render_tools(tools) }}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- if _sys.content -%}
+{{- '<|im_start|>system\n' + _sys.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- set _last_user = namespace(value=-1) -%}
+{%- if not _preserve -%}
+  {%- for m in messages -%}{%- if m.role == 'user' -%}{%- set _last_user.value = loop.index0 -%}{%- endif -%}{%- endfor -%}
+{%- endif -%}
+{%- set _fails = namespace(value=0) -%}
+{%- for m in messages -%}
+  {%- if loop.index0 < _head_count.value -%}
+  {%- elif m.role == 'user' -%}
+    {{- '<|im_start|>user\n' + (render_content(m.content) | trim) + '<|im_end|>\n' -}}
+    {%- set _fails.value = 0 -%}
+  {%- elif m.role == 'system' or m.role == 'developer' -%}
+    {{- '<|im_start|>system\n' + (render_content(m.content) | trim) + '<|im_end|>\n' -}}
+  {%- elif m.role == 'assistant' -%}
+    {#- History contract: full reasoning wins when preserve=true, summary wins when preserve=false -#}
+    {%- set _full = '' -%}
+    {%- if 'reasoning_content' in m -%}{%- set _full = render_reasoning(m.reasoning_content) | trim -%}
+    {%- elif 'reasoning' in m -%}{%- set _full = render_reasoning(m.reasoning) | trim -%}
+    {%- elif 'thinking' in m -%}{%- set _full = render_reasoning(m.thinking) | trim -%}
+    {%- endif -%}
+    {%- set _summ = '' -%}
+    {%- if 'reasoning_summary' in m and m.reasoning_summary is string -%}{%- set _summ = m.reasoning_summary | trim -%}{%- endif -%}
+    {%- set _reason = '' -%}
+    {%- if _preserve -%}
+      {%- set _reason = _full -%}
+    {%- else -%}
+      {%- if loop.index0 >= _last_user.value -%}{%- set _reason = _full -%}
+      {%- elif _summ -%}{%- set _reason = _summ -%}
+      {%- else -%}{%- set _reason = '' -%}{%- endif -%}
+    {%- endif -%}
+    {%- if _max_reason > 0 and _reason | length > _max_reason -%}{%- set _reason = _reason[:_max_reason] + '\n[REASONING TRUNCATED]' -%}{%- endif -%}
+    {{- '<|im_start|>assistant\n<think>' + _reason + '</think>' + (render_content(m.content) | trim) -}}
+    {%- if 'tool_calls' in m and m.tool_calls -%}{{ render_tool_calls(m.tool_calls) }}{%- endif -%}
+    {{- '<|im_end|>\n' -}}
+  {%- elif m.role == 'tool' -%}
+    {%- set _tc = render_content(m.content) | trim -%}
+    {%- if _max_resp > 0 and _tc | length > _max_resp -%}{%- set _tc = _tc[:_max_resp] + '\n[TRUNCATED - original length ' + (_tc | length | string) + ' chars, harness should keep head+tail for logs]' -%}{%- endif -%}
+    {%- if _tool_warn -%}
+      {%- set _cl = _tc | lower -%}
+      {%- set _head = _cl[:200] -%}
+      {%- set _is_code = ('throw new ' in _cl) or ('console.error' in _cl) or ('import ' in _head) or ('def ' in _head) -%}
+      {%- set _err_ok = ('"error": null' in _head) or ('"error":null' in _head) or ('"error": false' in _head) or ('exit code: 0' in _head) -%}
+      {%- set _strong = false -%}
+      {%- if not _is_code and not _err_ok -%}
+        {%- if ('"error":' in _head) or ('"status": "error"' in _head) or ('traceback (most recent call last):' in _head) or ('command not found' in _head) or ('fatal:' in _head) or (_head[:10] == 'exception:') or (_head[:10] == 'failed to ') -%}{%- set _strong = true -%}{%- endif -%}
+      {%- endif -%}
+      {%- if _strong -%}{%- set _fails.value = _fails.value + 1 -%}{%- else -%}{%- set _fails.value = 0 -%}{%- endif -%}
+    {%- endif -%}
+    {{- '<|im_start|>tool\n' + _tc -}}
+    {%- if _tool_warn and _fails.value >= 2 -%}
+      {%- if _mode == 'agent' -%}{{- '\n\nSYSTEM: ' + (_fails.value | string) + ' consecutive tool errors. You already tried this path twice. Change arguments or approach, or ask the user — do not repeat the same call.' -}}
+      {%- else -%}{{- '\n\nSYSTEM: ' + (_fails.value | string) + ' consecutive tool errors. Change approach or arguments — do not repeat the same call.' -}}{%- endif -%}
+    {%- endif -%}
+    {{- '\n<|im_end|>\n' -}}
+  {%- else -%}
+    {{- '' -}}
+  {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+  {{- '<|im_start|>assistant\n<think>' -}}
+  {%- if not _thinking -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}
