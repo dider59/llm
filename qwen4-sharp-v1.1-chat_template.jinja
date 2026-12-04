@@ -1,413 +1,194 @@
-{#- Qwen4-Sharp v1.1 — Sharp port + Swift/ThinkingCap anti-loop lesson for Qwen4-35B-A3B (and other Qwen4 models)
-    Based on: peculiar-ragdoll/Qwen-Sharp (froggeric v22.5) + Qwen4 stock tokenizer-compat template.
-    DO NOT copy the Qwen3 Sharp file verbatim onto Qwen4. Qwen4 breaks 3 assumptions:
+{#- Qwen4-Sharp v1.2-llama.cpp — MINJA variant. Use this file for llama.cpp / GGUF only.
+    DO NOT use v1.1 (Transformers) in llama.cpp. v1.1 fails in llama.cpp for 3 reasons:
 
-    1. Tool role is <|im_start|>tool, NOT <|im_start|>user + <tool_response>. (Sharp/Qwen3 style)
-    2. Think is compact: <think>...</think> with NO newlines / no "\n\n" separator.
-       Generation prompt when thinking is off is <think></think>, not <think>\n\n</think>\n\n.
-    3. Effort vocabulary is xhigh / high / low / off, default HIGH. There is NO medium.
-       Qwen3.8 stock forced xhigh, so Sharp lowering to medium saved tokens. Qwen4 stock
-       already defaults to high — lowering the default to low/medium would cost quality,
-       not just tokens. So this port keeps high as default and lets terseness do the saving.
-    4. Qwen4 is multimodal with audio. Sharp has no audio branch — this port adds it.
+    1. {% generation %} / {% endgeneration %} is a Hugging Face extension. Minja does not
+       understand it, so it either errors or leaks template text into the prompt.
+    2. raise_exception() aborts llama.cpp tool-parser probing. llama.cpp probes the template
+       with synthetic messages (system not first, odd roles, tools with no user query) to
+       auto-build its tool-call parser. Any raise -> "400 Unable to generate parser".
+       This file has ZERO raise_exception calls. Unknown input is tolerated, never raised.
+    3. Minja implements only ~15 filters / ~5 tests. v1.1 used sort filter, .startswith(),
+       .split() / .join() string methods, and complex tests. This file uses only:
+       set / if / for / namespace / macro / tojson / trim / lower / length / string / in / slicing.
 
-    What is kept from Sharp:
-    - Force-appended terse system block (default on, toggleable, with a stakes-aware exemption)
-    - In-prompt effort steering via <|think_*|> tokens, stripped before rendering
-    - Reasoning-instructions only for xhigh / low (high gets only the stock effort line)
-    - Optional tool-arg / tool-response truncation knobs (default off)
-    - Tool-error escalation, but softened: only on 2+ consecutive STRONG errors, 1 short line
-    - preserve_thinking / preserve_reasoning handling
+    What was CUT for minja (use kwargs, not in-prompt tokens, in llama.cpp):
+    - In-prompt <|think_*|> / <|terse_*> / /think parsing. It needed .startswith()/.split()
+      stripping. In llama.cpp, set effort via chat_template_kwargs / server params only.
+      If you paste <|think_low|> into a message in this variant, it will stay in the prompt.
+    - Tool-result reordering by tool_call_id. It needed sort(). This file emits tool messages
+      in arrival order, which is correct for normal llama.cpp tool runs.
+    - Strict validation. No raises for bad roles, bad content, system-with-image, etc.
 
-    What is kept verbatim from Qwen4 stock (do not "improve" these — the model was trained on them):
-    - First system block: "Reasoning effort is set to <effort>." + tools block
-    - Tools block wording + <tool_call><function=name> XML format (no JSON format option)
-    - Compact <think> handling + {% generation %} masking for assistant turns
-
-    Improvements over Sharp (v1.0, see notes at bottom):
-    - high and xhigh are NOT collapsed. <|think_high|> -> high, <|think_xhigh|>/<|think_max|> -> xhigh.
-    - medium is mapped to high (Qwen4 has no medium), minimal -> low.
-    - Terse block is stakes-aware + exempts creative / teaching / emotional-support tasks.
-    - <|terse_off|>, <|verbose|>, /no_think, /think, /think_low, /think_high, /think_max slash commands.
-    - Tool-error warning is opt-out (tool_error_warning=false), strong-errors only, no emoji, no "MUST fundamentally change" thrash.
-    - Optional max_reasoning_chars to bound stale reasoning in long multi-turn runs (default 0 = off).
-    - Control tokens are still stripped by split/join (same limitation as Sharp: do not put
-      <|think_off|> literally inside a code example you want preserved).
-    v1.1 (Swift / ThinkingCap lesson): Swift and ThinkingCap both ship the STOCK Qwen3.8
-    template and get their gains from WEIGHTS, not prompt. Their lesson for a template is:
-    do not attack length directly — attack pathological loops. So the xhigh line and the
-    terse block now say: do not re-verify a checked conclusion, do not loop over the same
-    approach. And the default stays HIGH: Swift's own data shows its advantage shrinks
-    at medium (82.22% vs base 84.14% on GPQA-style effort test), so lowering effort to
-    chase tokens undoes a thinking-efficient fine-tune.
-
-    Usage (chat_template_kwargs — a bare top-level reasoning_effort is dropped by most servers):
-      {"reasoning_effort": "low" | "high" | "xhigh" | "off", "terse": true/false,
-       "preserve_thinking": true/false, "max_tool_arg_chars": 0, "max_tool_response_chars": 0,
-       "max_reasoning_chars": 0, "tool_error_warning": true/false, "add_vision_id": false}
-    In-prompt (any system / user / developer message, last one wins):
-      <|think_off|> <|think_on|> <|think_low|> <|think_high|> <|think_xhigh|> <|think_max|>
-      <|think_medium|> (=high)  <|terse_on|> <|terse_off|> <|verbose|>
-      /no_think  /think  /think_low  /think_high  /think_max  (at start of message)
+    What is KEPT: default high (not xhigh), terse block + anti-loop line, xhigh/low steering,
+    Qwen4 compact <think></think>, <|im_start|>tool role, Qwen4 tools block, preserve_thinking,
+    soft tool-error warning (2+ strong errors only), optional truncation knobs.
+    Usage (llama.cpp):
+      llama-server -m Qwen4-35B-A3B-*.gguf --jinja --chat-template-file qwen4-sharp-v1.2-llama.cpp-chat_template.jinja
+    Effort via kwargs: pass reasoning_effort=low/high/xhigh/off in your client request
+    (chat_template_kwargs), or leave unset for default high.
 -#}
-{%- set template_version = "qwen4-sharp-v1.1" -%}
-{%- set _tool_format = 'xml' -%}
-{%- set image_count = namespace(value=0) -%}
-{%- set video_count = namespace(value=0) -%}
-{%- set audio_count = namespace(value=0) -%}
-{%- set add_vision_id = add_vision_id if add_vision_id is defined else false -%}
-{%- set max_tool_arg_chars = max_tool_arg_chars if max_tool_arg_chars is defined else 0 -%}
-{%- set max_tool_response_chars = max_tool_response_chars if max_tool_response_chars is defined else 0 -%}
-{%- set max_reasoning_chars = max_reasoning_chars if max_reasoning_chars is defined else 0 -%}
-{%- set tool_error_warning = tool_error_warning if tool_error_warning is defined else true -%}
 {%- set _terse_on = terse if terse is defined else true -%}
-{%- if verbose is defined and verbose -%}
-  {%- set _terse_on = false -%}
-{%- endif -%}
-{%- set _preserve_thinking = preserve_thinking if preserve_thinking is defined and preserve_thinking is not none else (preserve_reasoning if preserve_reasoning is defined and preserve_reasoning is not none else true) -%}
-{%- set _has_tools = (tools is defined and tools and tools is iterable and tools is not mapping) -%}
-
-{#- ---- Effort resolution: Qwen4 native vocabulary, Sharp mapping on top ---- -#}
-{%- set _effort_raw = (reasoning_effort | string | lower) if reasoning_effort is defined and reasoning_effort is not none else 'high' -%}
-{%- if _effort_raw in ('none', 'off', 'false') -%}
-  {%- set _mapped_effort = 'off' -%}
-{%- elif _effort_raw in ('minimal', 'low') -%}
-  {%- set _mapped_effort = 'low' -%}
-{%- elif _effort_raw in ('medium',) -%}
-  {%- set _mapped_effort = 'high' -%}
-{%- elif _effort_raw in ('high',) -%}
-  {%- set _mapped_effort = 'high' -%}
-{%- elif _effort_raw in ('xhigh', 'max', 'extreme', 'ultracode', 'deep', 'long') -%}
-  {%- set _mapped_effort = 'xhigh' -%}
-{%- else -%}
-  {%- set _mapped_effort = 'high' -%}
-{%- endif -%}
-{%- set ns_state = namespace(thinking=true, effort=_mapped_effort, terse=_terse_on) -%}
+{%- if verbose is defined and verbose -%}{%- set _terse_on = false -%}{%- endif -%}
+{%- set _preserve = preserve_thinking if preserve_thinking is defined and preserve_thinking is not none else true -%}
+{%- set _tool_warn = tool_error_warning if tool_error_warning is defined else true -%}
+{%- set _max_arg = max_tool_arg_chars if max_tool_arg_chars is defined else 0 -%}
+{%- set _max_resp = max_tool_response_chars if max_tool_response_chars is defined else 0 -%}
+{%- set _max_reason = max_reasoning_chars if max_reasoning_chars is defined else 0 -%}
+{%- set _has_tools = false -%}
+{%- if tools is defined and tools -%}{%- set _has_tools = true -%}{%- endif -%}
+{%- set _effort_raw = 'high' -%}
+{%- if reasoning_effort is defined and reasoning_effort is not none -%}{%- set _effort_raw = reasoning_effort | string | lower -%}{%- endif -%}
+{%- set _effort = 'high' -%}
+{%- if _effort_raw in ('none', 'off', 'false') -%}{%- set _effort = 'off' -%}
+{%- elif _effort_raw in ('minimal', 'low') -%}{%- set _effort = 'low' -%}
+{%- elif _effort_raw in ('medium', 'high') -%}{%- set _effort = 'high' -%}
+{%- elif _effort_raw in ('xhigh', 'max', 'extreme', 'ultracode', 'deep', 'long') -%}{%- set _effort = 'xhigh' -%}
+{%- else -%}{%- set _effort = 'high' -%}{%- endif -%}
+{%- set _thinking = true -%}
+{%- if _effort == 'off' -%}{%- set _thinking = false -%}{%- endif -%}
 {%- if enable_thinking is defined and enable_thinking is not none -%}
   {%- if enable_thinking -%}
-    {%- if _mapped_effort == 'off' -%}
-      {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}
-    {%- endif -%}
-    {%- set ns_state.thinking = true -%}
-    {%- set ns_state.effort = _mapped_effort -%}
+    {%- set _thinking = true -%}
+    {%- if _effort == 'off' -%}{%- set _effort = 'high' -%}{%- endif -%}
   {%- else -%}
-    {%- if reasoning_effort is defined and reasoning_effort is not none and _mapped_effort != 'off' -%}
-      {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ _effort_raw ~ '.') -}}
-    {%- endif -%}
-    {%- set ns_state.thinking = false -%}
-    {%- set ns_state.effort = 'off' -%}
+    {%- set _thinking = false -%}
+    {%- set _effort = 'off' -%}
   {%- endif -%}
-{%- else -%}
-  {%- set ns_state.thinking = (_mapped_effort != 'off') -%}
-  {%- set ns_state.effort = _mapped_effort -%}
 {%- endif -%}
-
-{#- ---- In-prompt control tokens: last one wins, scanned across system/developer/user ---- -#}
-{%- for msg in messages -%}
-  {%- if msg.role == 'system' or msg.role == 'developer' or msg.role == 'user' -%}
-    {%- set _texts = [] -%}
-    {%- if msg.content is string -%}
-      {%- set _texts = [msg.content] -%}
-    {%- elif msg.content is iterable and msg.content is not mapping -%}
-      {%- for item in msg.content -%}
-        {%- if item is string -%}
-          {%- set _texts = _texts + [item] -%}
-        {%- elif item is mapping and 'text' in item and item.text is string -%}
-          {%- set _texts = _texts + [item.text] -%}
-        {%- endif -%}
-      {%- endfor -%}
-    {%- endif -%}
-    {%- for _t in _texts -%}
-      {%- set _ts = _t | trim -%}
-      {#- Slash commands (start of message) -#}
-      {%- if _ts.startswith('/no_think') or _ts.startswith('/think_off') -%}
-        {%- set ns_state.thinking = false -%}
-        {%- set ns_state.effort = 'off' -%}
-      {%- elif _ts.startswith('/think_max') or _ts.startswith('/think_xhigh') -%}
-        {%- set ns_state.thinking = true -%}
-        {%- set ns_state.effort = 'xhigh' -%}
-      {%- elif _ts.startswith('/think_high') -%}
-        {%- set ns_state.thinking = true -%}
-        {%- set ns_state.effort = 'high' -%}
-      {%- elif _ts.startswith('/think_low') or _ts.startswith('/think_minimal') -%}
-        {%- set ns_state.thinking = true -%}
-        {%- set ns_state.effort = 'low' -%}
-      {%- elif _ts.startswith('/think') -%}
-        {%- set ns_state.thinking = true -%}
-        {%- if ns_state.effort == 'off' -%}{%- set ns_state.effort = 'high' -%}{%- endif -%}
-      {%- endif -%}
-      {#- <|think_*|> tokens (anywhere, Sharp-compatible) -#}
-      {%- if '<|think_off|>' in _t -%}
-        {%- set ns_state.thinking = false -%}
-        {%- set ns_state.effort = 'off' -%}
-      {%- elif '<|think_xhigh|>' in _t or '<|think_max|>' in _t or '<|think_extreme|>' in _t or '<|think_ultracode|>' in _t or '<|think_deep|>' in _t -%}
-        {%- set ns_state.thinking = true -%}
-        {%- set ns_state.effort = 'xhigh' -%}
-      {%- elif '<|think_high|>' in _t -%}
-        {%- set ns_state.thinking = true -%}
-        {%- set ns_state.effort = 'high' -%}
-      {%- elif '<|think_low|>' in _t or '<|think_minimal|>' in _t -%}
-        {%- set ns_state.thinking = true -%}
-        {%- set ns_state.effort = 'low' -%}
-      {%- elif '<|think_medium|>' in _t -%}
-        {%- set ns_state.thinking = true -%}
-        {%- set ns_state.effort = 'high' -%}
-      {%- elif '<|think_on|>' in _t -%}
-        {%- set ns_state.thinking = true -%}
-        {%- if ns_state.effort == 'off' -%}{%- set ns_state.effort = 'high' -%}{%- endif -%}
-      {%- endif -%}
-      {#- Terse / verbose tokens (independent of think tokens) -#}
-      {%- if '<|terse_off|>' in _t or '<|verbose|>' in _t -%}
-        {%- set ns_state.terse = false -%}
-      {%- elif '<|terse_on|>' in _t -%}
-        {%- set ns_state.terse = true -%}
-      {%- endif -%}
-    {%- endfor -%}
-  {%- endif -%}
-{%- endfor -%}
-
-{#- ---- Effort line: Qwen4 stock line verbatim, + one steering sentence only for xhigh/low ---- -#}
-{%- set _effort_line = 'Reasoning effort is set to ' + ns_state.effort + '.' -%}
-{%- if ns_state.thinking and ns_state.effort == 'xhigh' -%}
+{%- set _effort_line = 'Reasoning effort is set to ' + _effort + '.' -%}
+{%- if _thinking and _effort == 'xhigh' -%}
   {%- set _effort_line = _effort_line + ' Think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer. Stop when evidence is sufficient — do not re-verify a conclusion you already checked, and do not loop over the same approach.' -%}
-{%- elif ns_state.thinking and ns_state.effort == 'low' -%}
+{%- elif _thinking and _effort == 'low' -%}
   {%- set _effort_line = _effort_line + ' Keep thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.' -%}
 {%- endif -%}
-
-{#- ---- Terse block: Sharp core + stakes-aware + creative/teaching exemption (improvement) ---- -#}
-{%- if ns_state.thinking -%}
+{%- if _thinking -%}
   {%- set _terse_lead = 'Answer directly, after thinking. Lead with the answer, then only what it needs to be correct and usable.' -%}
 {%- else -%}
   {%- set _terse_lead = 'Answer directly and concisely. Give the answer with only what it needs to be correct and usable.' -%}
 {%- endif -%}
-{%- set _terse_core -%}
-Never: open with preamble or pleasantries; restate the question; add filler transitions; hedge with niceties; or repeat a point you've already made.
-Always: keep essential steps, caveats, uncertainties, and specifics — never drop correctness or a needed warning for brevity. Keep the final answer lean. Use the least structure that conveys it (plain prose when short; lists or code only when they earn their place). If genuinely uncertain, say so and explain why — never omit uncertainty for the sake of brevity.
-Match density to stakes: trivial question -> a line or a few lines; hard, consequential, or ambiguous task -> take the space it needs and show the check. If a user request is genuinely ambiguous, ask a sharp question, don't guess.
-Do not loop: if you already checked a conclusion, do not re-verify it again. If an approach failed twice, change the approach instead of retrying it.
-This terseness does not apply to creative writing, brainstorming, teaching, or emotional support — there, follow the user's tone and take the space the task needs.
-{%- endset -%}
-{%- set _terse = _terse_lead ~ '\n' ~ (_terse_core | trim) -%}
-
-{#- ---- Macros ---- -#}
-{%- macro render_content(content, do_vision_count, is_system_content=false) -%}
-  {%- if content is string -%}
-    {{- content -}}
-  {%- elif content is iterable and content is not mapping -%}
+{%- set _terse = _terse_lead + '\nNever: open with preamble or pleasantries; restate the question; add filler transitions; hedge with niceties; or repeat a point you already made.\nAlways: keep essential steps, caveats, uncertainties, and specifics — never drop correctness or a needed warning for brevity. Keep the final answer lean. Use the least structure that conveys it (plain prose when short; lists or code only when they earn their place). If genuinely uncertain, say so and explain why — never omit uncertainty for the sake of brevity.\nMatch density to stakes: trivial question -> a line or a few lines; hard, consequential, or ambiguous task -> take the space it needs and show the check. If a user request is genuinely ambiguous, ask a sharp question, don\'t guess.\nDo not loop: if you already checked a conclusion, do not re-verify it again. If an approach failed twice, change the approach instead of retrying it.\nThis terseness does not apply to creative writing, brainstorming, teaching, or emotional support — there, follow the user\'s tone and take the space the task needs.' -%}
+{%- macro render_content(content) -%}
+  {%- if content is string -%}{{ content }}
+  {%- elif content is none -%}{{- '' -}}
+  {%- else -%}
     {%- for item in content -%}
       {%- if item is mapping -%}
-        {%- if item.type == 'image' or 'image' in item or 'image_url' in item -%}
-          {%- if is_system_content -%}{{- raise_exception('System message cannot contain images.') -}}{%- endif -%}
-          {%- if do_vision_count -%}{%- set image_count.value = image_count.value + 1 -%}{%- endif -%}
-          {%- if add_vision_id -%}{{- 'Picture ' ~ image_count.value ~ ': ' -}}{%- endif -%}
-          {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
-        {%- elif item.type == 'video' or 'video' in item or 'video_url' in item -%}
-          {%- if is_system_content -%}{{- raise_exception('System message cannot contain videos.') -}}{%- endif -%}
-          {%- if do_vision_count -%}{%- set video_count.value = video_count.value + 1 -%}{%- endif -%}
-          {%- if add_vision_id -%}{{- 'Video ' ~ video_count.value ~ ': ' -}}{%- endif -%}
-          {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
-        {%- elif item.type == 'audio' or 'audio' in item or 'audio_url' in item -%}
-          {%- if is_system_content -%}{{- raise_exception('System message cannot contain audio.') -}}{%- endif -%}
-          {%- if do_vision_count -%}{%- set audio_count.value = audio_count.value + 1 -%}{%- endif -%}
-          {%- if add_vision_id -%}{{- 'Audio ' ~ audio_count.value ~ ': ' -}}{%- endif -%}
-          {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
-        {%- elif 'text' in item -%}
-          {{- item.text -}}
-        {%- else -%}
-          {{- raise_exception('Unexpected item type in content.') -}}
+        {%- if item.type == 'image' or 'image' in item or 'image_url' in item -%}{{ '<|vision_start|><|image_pad|><|vision_end|>' }}
+        {%- elif item.type == 'video' or 'video' in item or 'video_url' in item -%}{{ '<|vision_start|><|video_pad|><|vision_end|>' }}
+        {%- elif item.type == 'audio' or 'audio' in item or 'audio_url' in item -%}{{ '<|audio_start|><|audio_pad|><|audio_end|>' }}
+        {%- elif 'text' in item -%}{{ item.text }}
         {%- endif -%}
-      {%- else -%}
-        {{- item | string -}}
-      {%- endif -%}
+      {%- else -%}{{ item | string }}{%- endif -%}
     {%- endfor -%}
-  {%- elif content is none or content is undefined -%}
-    {{- '' -}}
-  {%- else -%}
-    {{- raise_exception('Unexpected content type.') -}}
   {%- endif -%}
 {%- endmacro -%}
-{%- macro render_reasoning(reasoning) -%}
-  {%- if reasoning is string -%}{{- reasoning -}}
-  {%- elif reasoning is iterable and reasoning is not mapping -%}
-    {%- for item in reasoning -%}
-      {%- if item is string -%}{{- item -}}{%- elif item is mapping and item.get('type') in (none, 'text') -%}{{- item.get('text', '') | default('', true) -}}{%- else -%}{{- item | tojson -}}{%- endif -%}
+{%- macro render_reasoning(r) -%}
+  {%- if r is string -%}{{ r }}
+  {%- elif r is none -%}{{- '' -}}
+  {%- else -%}
+    {%- for item in r -%}
+      {%- if item is string -%}{{ item }}
+      {%- elif item is mapping and 'text' in item -%}{{ item.text }}
+      {%- else -%}{{ item | tojson }}{%- endif -%}
     {%- endfor -%}
-  {%- elif reasoning is not none -%}{{- reasoning | tojson -}}{%- endif -%}
+  {%- endif -%}
 {%- endmacro -%}
 {%- macro render_tools(tools) -%}
   {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
   {%- for tool in tools -%}
-    {%- if tool is not mapping -%}{{- raise_exception('Unexpected tool spec. Expected a function schema dict.') -}}
-    {%- elif tool.get('type') == 'function' and 'function' in tool -%}{{- tool | tojson -}}
-    {%- elif 'function' in tool -%}{{- ({'type': 'function', 'function': tool['function']}) | tojson -}}
-    {%- else -%}{{- ({'type': 'function', 'function': tool}) | tojson -}}{%- endif -%}
+    {%- if tool is mapping and 'function' in tool -%}{{ tool | tojson }}
+    {%- elif tool is mapping -%}{{ ({'type': 'function', 'function': tool}) | tojson }}
+    {%- else -%}{{ tool | tojson }}{%- endif -%}
     {{- '\n' -}}
   {%- endfor -%}
-  {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
-  {{- '<tool_call>\n<function={function-name}>\n\n{parameter-value}\n\n</function>\n</tool_call>' -}}
+  {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n\n{parameter-value}\n\n</function>\n</tool_call>' -}}
 {%- endmacro -%}
 {%- macro render_tool_calls(tool_calls) -%}
-  {%- for tool_call in tool_calls -%}
-    {%- if tool_call.function is mapping -%}
-      {%- set _name = tool_call.function.get('name', '') -%}
-      {%- set _args = tool_call.function.get('arguments') -%}
-    {%- else -%}
-      {%- set _name = tool_call.get('name', '') -%}
-      {%- set _args = tool_call.get('arguments') -%}
-    {%- endif -%}
-    {{- '<tool_call>\n<function=' ~ _name ~ '>\n' -}}
+  {%- for tc in tool_calls -%}
+    {%- set _fn = tc.function if 'function' in tc else tc -%}
+    {%- set _name = _fn.name if 'name' in _fn else '' -%}
+    {%- set _args = _fn.arguments if 'arguments' in _fn else none -%}
+    {{- '<tool_call>\n<function=' + _name + '>\n' -}}
     {%- if _args is mapping -%}
-      {%- for _an, _av in _args | items -%}
+      {%- for _an, _av in _args.items() -%}
         {{- '\n' -}}
         {%- if _av is string -%}{%- set _avs = _av -%}{%- else -%}{%- set _avs = _av | tojson -%}{%- endif -%}
-        {%- if max_tool_arg_chars > 0 and _avs | length > max_tool_arg_chars -%}
-          {{- _avs[:max_tool_arg_chars] + '\n[TRUNCATED - original length ' ~ (_avs | length | string) ~ ' chars]' -}}
-        {%- else -%}{{- _avs -}}{%- endif -%}
+        {%- if _max_arg > 0 and _avs | length > _max_arg -%}{{ _avs[:_max_arg] + '\n[TRUNCATED]' }}{%- else -%}{{ _avs }}{%- endif -%}
         {{- '\n\n' -}}
       {%- endfor -%}
-    {%- elif _args is not none and (_args is not string or (_args | trim) != '') -%}
-      {{- raise_exception('Unexpected argument types. Expected dict.') -}}
     {%- endif -%}
     {{- '</function>\n</tool_call>' -}}
   {%- endfor -%}
 {%- endmacro -%}
-{%- macro strip_control(s) -%}
-  {%- set _x = s -%}
-  {%- for _tok in ['<|think_off|>', '<|think_on|>', '<|think_xhigh|>', '<|think_high|>', '<|think_low|>', '<|think_minimal|>', '<|think_medium|>', '<|think_max|>', '<|think_extreme|>', '<|think_ultracode|>', '<|think_deep|>', '<|terse_on|>', '<|terse_off|>', '<|verbose|>', '/no_think', '/think_off', '/think_max', '/think_xhigh', '/think_high', '/think_low', '/think_minimal', '/think'] -%}
-    {%- if _tok in _x -%}{%- set _x = _x.split(_tok) | join('') -%}{%- endif -%}
-  {%- endfor -%}
-  {{- _x | trim -}}
-{%- endmacro -%}
-
-{%- if not messages -%}{{- raise_exception('No messages provided.') -}}{%- endif -%}
-
-{#- ---- Head system messages: merge, strip control tokens, append terse ---- -#}
-{%- set head = namespace(count=0, seen_non_system=false) -%}
-{%- for message in messages -%}
-  {%- if (message.role == 'system' or message.role == 'developer') and not head.seen_non_system -%}
-    {%- set head.count = head.count + 1 -%}
-  {%- else -%}
-    {%- set head.seen_non_system = true -%}
+{%- set _head_count = namespace(value=0) -%}
+{%- set _seen_nonsys = namespace(value=false) -%}
+{%- for m in messages -%}
+  {%- if (m.role == 'system' or m.role == 'developer') and not _seen_nonsys.value -%}{%- set _head_count.value = _head_count.value + 1 -%}
+  {%- else -%}{%- set _seen_nonsys.value = true -%}{%- endif -%}
+{%- endfor -%}
+{%- set _sys = namespace(content='') -%}
+{%- for m in messages -%}
+  {%- if loop.index0 < _head_count.value -%}
+    {%- set _part = render_content(m.content) | trim -%}
+    {%- if _part -%}
+      {%- if _sys.content -%}{%- set _sys.content = _sys.content + '\n\n' + _part -%}{%- else -%}{%- set _sys.content = _part -%}{%- endif -%}
+    {%- endif -%}
   {%- endif -%}
 {%- endfor -%}
-{%- set sys_state = namespace(content='') -%}
-{%- for message in messages[:head.count] -%}
-  {%- set _part = strip_control(render_content(message.content, false, true)) | trim -%}
-  {%- if _part -%}
-    {%- if sys_state.content -%}{%- set sys_state.content = sys_state.content ~ '\n\n' ~ _part -%}{%- else -%}{%- set sys_state.content = _part -%}{%- endif -%}
-  {%- endif -%}
-{%- endfor -%}
-{%- set _msgs = messages[head.count:] -%}
-{%- if ns_state.terse -%}
-  {%- if not sys_state.content -%}{%- set sys_state.content = _terse | trim -%}{%- else -%}{%- set sys_state.content = (sys_state.content | trim) ~ '\n\n' ~ (_terse | trim) -%}{%- endif -%}
+{%- if _terse_on -%}
+  {%- if _sys.content -%}{%- set _sys.content = _sys.content + '\n\n' + _terse -%}{%- else -%}{%- set _sys.content = _terse -%}{%- endif -%}
 {%- endif -%}
-
-{#- ---- Block 1 (Qwen4 stock): effort + tools. Block 2: user system + terse. ---- -#}
 {{- '<|im_start|>system\n' + _effort_line -}}
-{%- if _has_tools -%}
-  {{- '\n\n' -}}{{- render_tools(tools) -}}
-{%- endif -%}
+{%- if _has_tools -%}{{- '\n\n' -}}{{ render_tools(tools) }}{%- endif -%}
 {{- '<|im_end|>\n' -}}
-{%- if sys_state.content -%}
-  {{- '<|im_start|>system\n' + sys_state.content + '<|im_end|>\n' -}}
+{%- if _sys.content -%}
+{{- '<|im_start|>system\n' + _sys.content + '<|im_end|>\n' -}}
 {%- endif -%}
-
-{#- ---- Tool-result ordering: Qwen4 stock (text-only runs sorted by tool_call_id) ---- -#}
-{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
-{%- for message in _msgs + [none] -%}
-  {%- if message is none or message.get('role') != 'tool' -%}
-    {%- if not order.unresolved -%}{%- set order.pending = order.pending | sort(attribute='position') -%}{%- endif -%}
-    {%- for item in order.pending -%}{%- set order.messages = order.messages + [item.message] -%}{%- endfor -%}
-    {%- set order.pending = [] -%}{%- set order.unresolved = false -%}
-    {%- if message is not none -%}
-      {%- if message.get('role') == 'assistant' -%}
-        {%- set order.call_ids = [] -%}
-        {%- for call in message.get('tool_calls') or [] -%}
-          {%- if call is mapping and call.get('id') is not none -%}{%- set order.call_ids = order.call_ids + [call.id | string] -%}{%- endif -%}
-        {%- endfor -%}
-      {%- endif -%}
-      {%- set order.messages = order.messages + [message] -%}
-    {%- endif -%}
-  {%- else -%}
-    {%- set _tc = message.get('content') -%}
-    {%- if _tc is iterable and _tc is not string and _tc is not mapping -%}
-      {%- for part in _tc -%}{%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}{%- set order.unresolved = true -%}{%- endif -%}{%- endfor -%}
-    {%- elif _tc is not none and _tc is not string -%}{%- set order.unresolved = true -%}{%- endif -%}
-    {%- set _cid = message.get('tool_call_id') -%}
-    {%- set _match = namespace(position=none) -%}
-    {%- for _cid2 in order.call_ids -%}{%- if _cid is not none and _cid2 == (_cid | string) and _match.position is none -%}{%- set _match.position = loop.index0 -%}{%- endif -%}{%- endfor -%}
-    {%- if _match.position is none -%}{%- set order.unresolved = true -%}{%- endif -%}
-    {%- set order.pending = order.pending + [{'position': _match.position, 'message': message}] -%}
-  {%- endif -%}
-{%- endfor -%}
-{%- set _msgs = order.messages -%}
-
-{#- ---- preserve_thinking: keep reasoning only on/after last user turn when false ---- -#}
-{%- set ns = namespace(last_user=-1) -%}
-{%- if not _preserve_thinking -%}
-  {%- for message in _msgs -%}{%- if message.get('role') == 'user' -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}{%- endfor -%}
+{%- set _last_user = namespace(value=-1) -%}
+{%- if not _preserve -%}
+  {%- for m in messages -%}{%- if m.role == 'user' -%}{%- set _last_user.value = loop.index0 -%}{%- endif -%}{%- endfor -%}
 {%- endif -%}
-
-{#- ---- Main loop ---- -#}
-{%- set ns2 = namespace(prev_role='', consecutive_failures=0) -%}
-{%- for message in _msgs -%}
-  {%- set _role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
-  {%- if _role in ('system', 'user') -%}
-    {%- set _content = strip_control(render_content(message.get('content'), true, _role == 'system')) | trim -%}
-    {{- '<|im_start|>' + _role + '\n' + _content + '<|im_end|>\n' -}}
-    {%- if _role == 'user' -%}{%- set ns2.consecutive_failures = 0 -%}{%- endif -%}
-  {%- elif _role == 'assistant' -%}
-    {%- if not _preserve_thinking and loop.index0 < ns.last_user -%}
-      {%- set _reasoning = '' -%}
-    {%- elif 'reasoning_content' in message -%}
-      {%- set _reasoning = render_reasoning(message['reasoning_content']) | trim -%}
-    {%- elif 'reasoning' in message -%}
-      {%- set _reasoning = render_reasoning(message['reasoning']) | trim -%}
-    {%- elif 'thinking' in message -%}
-      {%- set _reasoning = render_reasoning(message['thinking']) | trim -%}
-    {%- else -%}
-      {%- set _reasoning = '' -%}
+{%- set _fails = namespace(value=0) -%}
+{%- for m in messages -%}
+  {%- if loop.index0 < _head_count.value -%}
+  {%- elif m.role == 'user' -%}
+    {{- '<|im_start|>user\n' + (render_content(m.content) | trim) + '<|im_end|>\n' -}}
+    {%- set _fails.value = 0 -%}
+  {%- elif m.role == 'system' or m.role == 'developer' -%}
+    {{- '<|im_start|>system\n' + (render_content(m.content) | trim) + '<|im_end|>\n' -}}
+  {%- elif m.role == 'assistant' -%}
+    {%- set _reason = '' -%}
+    {%- if not _preserve and loop.index0 < _last_user.value -%}{%- set _reason = '' -%}
+    {%- elif 'reasoning_content' in m -%}{%- set _reason = render_reasoning(m.reasoning_content) | trim -%}
+    {%- elif 'reasoning' in m -%}{%- set _reason = render_reasoning(m.reasoning) | trim -%}
+    {%- elif 'thinking' in m -%}{%- set _reason = render_reasoning(m.thinking) | trim -%}
     {%- endif -%}
-    {%- if max_reasoning_chars > 0 and _reasoning | length > max_reasoning_chars -%}
-      {%- set _reasoning = _reasoning[:max_reasoning_chars] + '\n[REASONING TRUNCATED - original length ' ~ (_reasoning | length | string) ~ ' chars]' -%}
-    {%- endif -%}
-    {%- set _content = render_content(message.get('content'), true) | trim -%}
-    {{- '<|im_start|>assistant\n' -}}
-    {%- generation -%}
-    {{- '<think>' + _reasoning + '</think>' + _content -}}
-    {%- if message.get('tool_calls') -%}{{- render_tool_calls(message['tool_calls']) -}}{%- endif -%}
-    {%- endgeneration -%}
+    {%- if _max_reason > 0 and _reason | length > _max_reason -%}{%- set _reason = _reason[:_max_reason] + '\n[REASONING TRUNCATED]' -%}{%- endif -%}
+    {{- '<|im_start|>assistant\n<think>' + _reason + '</think>' + (render_content(m.content) | trim) -}}
+    {%- if 'tool_calls' in m and m.tool_calls -%}{{ render_tool_calls(m.tool_calls) }}{%- endif -%}
     {{- '<|im_end|>\n' -}}
-  {%- elif _role == 'tool' -%}
-    {%- set _content = render_content(message.get('content'), true) | trim -%}
-    {%- if max_tool_response_chars > 0 and _content | length > max_tool_response_chars -%}
-      {%- set _content = _content[:max_tool_response_chars] + '\n[TRUNCATED - original length ' ~ (_content | length | string) ~ ' chars]' -%}
+  {%- elif m.role == 'tool' -%}
+    {%- set _tc = render_content(m.content) | trim -%}
+    {%- if _max_resp > 0 and _tc | length > _max_resp -%}{%- set _tc = _tc[:_max_resp] + '\n[TRUNCATED]' -%}{%- endif -%}
+    {%- if _tool_warn -%}
+      {%- set _cl = _tc | lower -%}
+      {%- set _head = _cl[:200] -%}
+      {%- set _is_code = ('throw new ' in _cl) or ('console.error' in _cl) or ('import ' in _head) or ('def ' in _head) -%}
+      {%- set _err_ok = ('"error": null' in _head) or ('"error":null' in _head) or ('"error": false' in _head) or ('exit code: 0' in _head) -%}
+      {%- set _strong = false -%}
+      {%- if not _is_code and not _err_ok -%}
+        {%- if ('"error":' in _head) or ('"status": "error"' in _head) or ('traceback (most recent call last):' in _head) or ('command not found' in _head) or ('fatal:' in _head) or (_head[:10] == 'exception:') or (_head[:10] == 'failed to ') -%}{%- set _strong = true -%}{%- endif -%}
+      {%- endif -%}
+      {%- if _strong -%}{%- set _fails.value = _fails.value + 1 -%}{%- else -%}{%- set _fails.value = 0 -%}{%- endif -%}
     {%- endif -%}
-    {#- Softened error escalation: strong errors only, 2+ consecutive, one short line -#}
-    {%- if tool_error_warning -%}
-      {%- set _cl = _content | lower -%}
-      {%- set _chead = _cl[:200] -%}
-      {%- set _is_code = ('throw new ' in _cl or 'console.error' in _cl or 'import ' in _chead or 'def ' in _chead or 'function ' in _chead) -%}
-      {%- set _err_ok = ('"error": null' in _chead or '"error":null' in _chead or '"error": false' in _chead or '"error":false' in _chead or '"error": ""' in _chead or '"error":""' in _chead or 'exit code: 0' in _chead) -%}
-      {%- set _strong = (('"error":' in _chead and not _err_ok) or '"status": "error"' in _chead or '"status":"error"' in _chead or 'traceback (most recent call last):' in _chead or 'command not found' in _chead or 'fatal:' in _chead or _chead.startswith('exception:') or _chead.startswith('failed to ')) -%}
-      {%- if not _is_code and _strong -%}{%- set ns2.consecutive_failures = ns2.consecutive_failures + 1 -%}{%- else -%}{%- set ns2.consecutive_failures = 0 -%}{%- endif -%}
-    {%- endif -%}
-    {{- '<|im_start|>tool\n' + _content -}}
-    {%- if tool_error_warning and ns2.consecutive_failures >= 2 -%}
-      {{- '\n\nSYSTEM: ' ~ ns2.consecutive_failures ~ ' consecutive tool errors. Change approach or arguments — do not repeat the same call.' -}}
-    {%- endif -%}
+    {{- '<|im_start|>tool\n' + _tc -}}
+    {%- if _tool_warn and _fails.value >= 2 -%}{{- '\n\nSYSTEM: ' + (_fails.value | string) + ' consecutive tool errors. Change approach or arguments — do not repeat the same call.' -}}{%- endif -%}
     {{- '\n<|im_end|>\n' -}}
   {%- else -%}
-    {{- raise_exception('Unexpected message role ' ~ message.get('role') ~ '. Supported roles are system, developer, user, assistant and tool.') -}}
+    {{- '' -}}
   {%- endif -%}
-  {%- set ns2.prev_role = _role -%}
 {%- endfor -%}
-
-{#- ---- Generation prompt: Qwen4 compact form ---- -#}
 {%- if add_generation_prompt -%}
-  {{- '<|im_start|>assistant\n' -}}
-  {{- '<think>' -}}
-  {%- if not ns_state.thinking -%}
-    {{- '</think>' -}}
-  {%- endif -%}
+  {{- '<|im_start|>assistant\n<think>' -}}
+  {%- if not _thinking -%}{{- '</think>' -}}{%- endif -%}
 {%- endif -%}
