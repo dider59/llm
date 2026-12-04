@@ -36,7 +36,7 @@
 {%- set _max_reason = max_reasoning_chars if max_reasoning_chars is defined else 0 -%}
 {%- set _has_tools = false -%}
 {%- if tools is defined and tools -%}{%- set _has_tools = true -%}{%- endif -%}
-{%- set _effort_raw = 'high' -%}
+{%- set _effort_raw = 'xhigh' -%}
 {%- if reasoning_effort is defined and reasoning_effort is not none -%}{%- set _effort_raw = reasoning_effort | string | lower -%}{%- endif -%}
 {%- set _effort = 'high' -%}
 {%- if _effort_raw in ('none', 'off', 'false') -%}{%- set _effort = 'off' -%}
