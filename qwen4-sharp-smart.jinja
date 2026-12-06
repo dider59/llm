@@ -115,7 +115,7 @@
 {%- if enable_thinking == false or reasoning_effort == 'off' -%}
     {%- set effort = 'off' -%}
 {%- else -%}
-    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'xhigh' -%}
 {%- endif -%}
 {%- set preserve_thinking = preserve_thinking | default(true) -%}
 {%- if preserve_thinking is not none and preserve_thinking is not boolean -%}
